@@ -1,0 +1,281 @@
+---
+title: "Step 1: Prepare pseudobulk input for tensor decomposition"
+output: html_document
+date: "2026-12-10"
+---
+
+# Overview
+
+This notebook turns a single-cell Seurat object into one **gene x cell type**
+matrix per sample. These matrices are the input for the tensor decomposition
+pipeline: stacked together, they form a gene x cell type x sample tensor.
+
+**What it does, step by step**
+
+1. **Gene filter.** Keeps genes detected (UMI count > 0) in at least
+   `min.cells.per.gene` cells across the whole dataset.
+2. **Variable-gene selection.** Sums raw UMI counts for every
+   (cell type, sample) group, converts to CPM, applies log2(CPM + 1), and keeps
+   the `n.vf` genes with the highest variance across all groups.
+3. **Per-sample matrices.** For each sample:
+   - Drops cell types with fewer than `min.cells.per.label` cells in that sample.
+   - Sums raw UMI counts per cell type and converts to CPM. CPM is computed
+     using all genes that passed the step-1 filter, not only the variable genes.
+   - Keeps the variable genes and applies log2(CPM + 1).
+   - Fills in any cell type that is missing or was dropped with a column of
+     zeros, so every sample's matrix has the same genes and cell types in the
+     same order.
+
+**Cell type names.** Spaces in cell type names are replaced with periods
+(e.g. `Malignant cluster` becomes `Malignant.cluster`). The renamed labels
+are used in all output files.
+
+**Input**
+
+- A Seurat object saved as `.RDS`, with **raw UMI counts** in the `counts`
+  layer of the chosen assay (usually `RNA`). Seurat v4 and v5 objects both work.
+- A metadata column with cell type labels.
+- A metadata column with sample IDs.
+
+**Output**
+
+Everything goes under `output.dir`:
+
+```
+output.dir/
+├── pseudobulk/                  <- written by this notebook
+│   ├── <sample.id>.tsv
+│   ├── variable.genes.tsv
+│   ├── cells.per.sample.and.celltype.tsv
+│   └── run.parameters.txt
+└── tensor_decomposition/        <- created here; filled by the tensor decomposition step
+```
+
+| File (in `pseudobulk/`) | Contents |
+|---|---|
+| `<sample.id>.tsv` | One per sample. Rows are genes, columns are cell types, values are log2(CPM + 1). |
+| `variable.genes.tsv` | The `n.vf` selected genes, in order of decreasing variance. |
+| `cells.per.sample.and.celltype.tsv` | Number of cells in each sample x cell type group. Groups below `min.cells.per.label` are zero-filled in the outputs. |
+| `run.parameters.txt` | Settings and package versions used for this run. |
+
+**Note on zeros.** A column of zeros means *"this cell type was absent or had
+too few cells in this sample"*, not *"no expression was measured"*. Check
+`cells.per.sample.and.celltype.tsv` when interpreting results.
+
+**How to run.** Edit the variables in **Setup: your data**, then knit or run
+all chunks.
+
+# Setup: your data
+
+Change these to match your data.
+
+```{r user-settings}
+# Main output folder for the whole pipeline. This notebook creates two subfolders:
+#   output.dir/pseudobulk/            <- pseudobulked matrices (this notebook)
+#   output.dir/tensor_decomposition/  <- tensor decomposition results (next step)
+output.dir <- "path/to/output/folder"
+
+# Path to the Seurat object (.RDS file)
+seurat.obj.path <- "path/to/seurat_object.RDS"
+
+# Metadata column holding cell type labels (e.g. "annotation.l1")
+celltype.annotation.col <- "annotation.l1"
+
+# Metadata column holding sample IDs (e.g. "sample.id")
+sample.id.col <- "sample.id"
+
+# Assay that holds the raw UMI counts. This is almost always "RNA".
+# Do not use SCT or integrated assays; they don't contain raw counts.
+assay.name <- "RNA"
+```
+
+# Setup: fixed parameters
+
+**Do not change these** if your results need to be comparable with the
+existing analyses.
+
+```{r fixed-parameters}
+n.vf                <- 10000 # number of most-variable genes to keep
+min.cells.per.label <- 5     # per sample: cell types with fewer cells are zero-filled
+min.cells.per.gene  <- 50    # genes must be detected in at least this many cells overall
+```
+
+# Load libraries
+
+Developed with Seurat 5.3.0, tidyverse 2.0.0 and Matrix 1.7-3. The exact
+versions should not matter much, because the notebook only sums and
+normalizes counts.
+
+```{r libraries, message=FALSE}
+library(Seurat)
+library(Matrix)
+```
+
+# Load and check the data
+
+```{r load-data}
+# Create the output folders
+pseudobulk.dir <- file.path(output.dir, "pseudobulk")
+tensor.dir     <- file.path(output.dir, "tensor_decomposition")
+dir.create(pseudobulk.dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(tensor.dir,     recursive = TRUE, showWarnings = FALSE)
+
+seurat.obj <- readRDS(seurat.obj.path)
+
+# Check that the metadata columns and the assay exist
+for (col in c(celltype.annotation.col, sample.id.col)) {
+  if (!col %in% colnames(seurat.obj@meta.data)) {
+    stop("Metadata column '", col, "' not found. Available columns: ",
+         paste(colnames(seurat.obj@meta.data), collapse = ", "))
+  }
+}
+if (!assay.name %in% Assays(seurat.obj)) {
+  stop("Assay '", assay.name, "' not found. Available assays: ",
+       paste(Assays(seurat.obj), collapse = ", "))
+}
+
+# Merged Seurat v5 objects can store counts in several layers
+# (counts.1, counts.2, ...). Join them into one counts layer.
+if (inherits(seurat.obj[[assay.name]], "Assay5")) {
+  seurat.obj[[assay.name]] <- JoinLayers(seurat.obj[[assay.name]])
+}
+
+# Raw UMI counts: genes x cells (sparse matrix)
+counts <- LayerData(seurat.obj, assay = assay.name, layer = "counts")
+
+# Cell type and sample for each cell, in the same order as the columns of `counts`
+meta        <- seurat.obj@meta.data[colnames(counts), ]
+cell.type   <- as.character(meta[[celltype.annotation.col]])
+cell.sample <- as.character(meta[[sample.id.col]])
+
+if (anyNA(cell.type) || anyNA(cell.sample)) {
+  stop("Some cells have no cell type or sample ID (NA). ",
+       "Remove or label these cells before running this notebook.")
+}
+
+# Replace spaces in cell type names with periods (e.g. "Malignant cluster" -> "Malignant.cluster"),
+# so names stay consistent with the column names used by the tensor decomposition step
+cell.type <- gsub(" ", ".", cell.type, fixed = TRUE)
+
+celltype.labels <- sort(unique(cell.type))
+sample.ids      <- sort(unique(cell.sample))
+
+rm(seurat.obj, meta); invisible(gc())  # free memory; only the counts matrix is needed now
+
+cat("Cells:", ncol(counts), "| Genes:", nrow(counts), "\n")
+cat("Cell types (", length(celltype.labels), "):", paste(celltype.labels, collapse = ", "), "\n")
+cat("Samples (", length(sample.ids), "):", paste(sample.ids, collapse = ", "), "\n")
+```
+
+# Helper: pseudobulk and CPM-normalize
+
+```{r helper-function}
+#' Sum raw counts within groups of cells and convert them to counts per million.
+#'
+#' @param counts Sparse genes x cells matrix of raw UMI counts.
+#' @param groups Group label for each cell (same length as ncol(counts)).
+#' @return Dense genes x groups matrix of CPM values; column names are the group labels.
+pseudobulk_cpm <- function(counts, groups) {
+  groups <- factor(groups)
+
+  # Membership matrix (cells x groups): 1 if the cell belongs to the group, else 0.
+  # Multiplying counts by it sums the counts of all cells in each group.
+  membership <- t(Matrix::fac2sparse(groups))
+  summed     <- as.matrix(counts %*% membership)
+  colnames(summed) <- levels(groups)
+
+  # Counts per million: divide each group by its total count, then multiply by 1e6
+  sweep(summed, 2, colSums(summed), "/") * 1e6
+}
+```
+
+# Step 1: Filter lowly detected genes
+
+```{r gene-filter}
+cells.per.gene <- Matrix::rowSums(counts > 0)
+counts <- counts[cells.per.gene >= min.cells.per.gene, ]
+
+cat("Genes detected in >=", min.cells.per.gene, "cells:", nrow(counts), "\n")
+
+if (nrow(counts) < n.vf) {
+  stop("Only ", nrow(counts), " genes pass the filter, fewer than n.vf = ", n.vf, ".")
+}
+```
+
+# Step 2: Select the most variable genes
+
+Variance is computed across all (cell type, sample) groups at once.
+All groups are used here, including those below `min.cells.per.label`,
+to stay consistent with the previous analyses.
+
+```{r variable-genes}
+group.key <- paste(cell.type, cell.sample, sep = " | ")
+all.groups.log.cpm <- log2(pseudobulk_cpm(counts, group.key) + 1)
+
+gene.var <- apply(all.groups.log.cpm, 1, var)
+variable.genes <- names(sort(gene.var, decreasing = TRUE))[1:n.vf]
+
+write.table(data.frame(variable.genes = variable.genes),
+            file.path(pseudobulk.dir, "variable.genes.tsv"),
+            sep = "\t", quote = FALSE, row.names = FALSE, col.names = TRUE)
+
+rm(all.groups.log.cpm)
+```
+
+# Step 3: Build one gene x cell type matrix per sample
+
+```{r per-sample-matrices}
+# Number of cells in every sample x cell type group (saved for reference)
+cell.counts <- table(sample = factor(cell.sample, levels = sample.ids),
+                     celltype = factor(cell.type, levels = celltype.labels))
+write.table(as.data.frame.matrix(cell.counts),
+            file.path(pseudobulk.dir, "cells.per.sample.and.celltype.tsv"),
+            sep = "\t", quote = FALSE, row.names = TRUE, col.names = NA)
+
+for (s.id in sample.ids) {
+  message("Processing sample: ", s.id)
+
+  # Cell types with enough cells in this sample
+  kept.types <- celltype.labels[cell.counts[s.id, ] >= min.cells.per.label]
+
+  if (length(kept.types) == 0) {
+    warning("Sample ", s.id, " has no cell type with >= ", min.cells.per.label,
+            " cells. No file written for this sample.")
+    next
+  }
+
+  # Start with all zeros: every cell type is a column, in a fixed order
+  out <- matrix(0, nrow = length(variable.genes), ncol = length(celltype.labels),
+                dimnames = list(variable.genes, celltype.labels))
+
+  # Pseudobulk the kept cell types. CPM uses all filtered genes,
+  # then the matrix is reduced to the variable genes.
+  use <- cell.sample == s.id & cell.type %in% kept.types
+  cpm <- pseudobulk_cpm(counts[, use, drop = FALSE], cell.type[use])
+  out[, colnames(cpm)] <- log2(cpm[variable.genes, , drop = FALSE] + 1)
+
+  stopifnot(identical(colnames(out), celltype.labels),
+            identical(rownames(out), variable.genes))
+
+  write.table(out, file.path(pseudobulk.dir, paste0(s.id, ".tsv")),
+              sep = "\t", quote = FALSE, row.names = TRUE, col.names = TRUE)
+}
+```
+
+# Record run parameters
+
+```{r save-parameters}
+writeLines(c(
+  paste("Run date:", Sys.time()),
+  paste("Seurat object:", seurat.obj.path),
+  paste("Output folder:", output.dir),
+  paste("Assay:", assay.name),
+  paste("Cell type column:", celltype.annotation.col),
+  paste("Sample ID column:", sample.id.col),
+  paste("n.vf:", n.vf),
+  paste("min.cells.per.label:", min.cells.per.label),
+  paste("min.cells.per.gene:", min.cells.per.gene),
+  "Cell type names: spaces replaced with periods",
+  "", capture.output(sessionInfo())
+), file.path(pseudobulk.dir, "run.parameters.txt"))
+```
